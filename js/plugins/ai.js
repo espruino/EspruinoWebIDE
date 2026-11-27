@@ -47,7 +47,8 @@ it executed. The expression can change state of the currently running program - 
 \`function a() {}\` will be able to overwrite the function \`a\``,
     upload: `Upload the given JavaScript code to the device's flash memory. It returns a promise which
 completes with what was written to the REPL after the code has been uploaded and executed.`,
-    display: `Display a message to the user in the IDE, in which you can use to explain what has been done and how to use the code that has been created`
+    display: `Display a message to the user in the IDE, in which you can use to explain what has been done and how to use the code that has been created`,
+    prompt: `Display a markdown-formatted message to the user, and wait for a response to be entered. Returns a promise with the respose`
   };
   const NOT_CONNECTED_MESSAGE = "The IDE is not connected to a device. Instruct the user to connect a device.";
 
@@ -64,6 +65,7 @@ in Espruino.API can be used as well.
 * \`Espruino.API.eval(javascript_string)\` ${DESCRIPTIONS.eval}
 * \`Espruino.API.upload(javascript_string)\` ${DESCRIPTIONS.upload}
 * \`Espruino.API.display(markdown)\` ${DESCRIPTIONS.display}
+* \`Espruino.API.prompt(markdown)\` ${DESCRIPTIONS.prompt}
 `,
     devices : () => new Promise(resolve => {
       Espruino.Core.Serial.getPorts(devices => {
@@ -152,6 +154,9 @@ in Espruino.API can be used as well.
     },
     display : markdown => {
       log(`Instructions:\n${Espruino.Core.HTML.markdownToHTML(markdown)}`, 'info');
+    },
+    prompt : markdown => {
+      return Espruino.Core.Terminal.showPrompt(`AI: ${Espruino.Core.HTML.markdownToHTML(markdown)}\nAI>`, 'info');
     }
   };
   /*-------------*/
@@ -279,6 +284,22 @@ in Espruino.API can be used as well.
         },
         execute: async ({ instructions }) => await Espruino.API.display(instructions),
       });
+      document.modelContext.registerTool({
+        name: 'prompt',
+        description: DESCRIPTIONS.prompt,
+        inputSchema: {
+          type: 'object',
+          properties: {
+            instructions: { type: 'string', description: "Markdown formatted instructions that explain what we're asking the user for" }
+          },
+          required: ['instructions'],
+        },
+        annotations: {
+          readOnlyHint: false,
+          consequentialHint: true
+        },
+        execute: async ({ instructions }) => await Espruino.API.prompt(instructions),
+      });
     }
     // Add AI icon (if on device AI possible)
     if (document.modelContext && ('LanguageModel' in globalThis)) {
@@ -350,14 +371,17 @@ in Espruino.API can be used as well.
           let tool = tools.find(t=>t.name==call.name);
           promise = promise.then(() => {
             return document.modelContext.executeTool(tool, call.arguments);
-          }).then(r => responses.push({
-            type: "tool-response",
-            value : new LanguageModelToolSuccess({
-              callId: call.callId,
-              name: call.name,
-              result: [{ type: "object", value: r }]
-            })
-          })).catch(err => responses.push({
+          }).then(r => {
+            if (t.name != "display")
+            responses.push({
+              type: "tool-response",
+              value : new LanguageModelToolSuccess({
+                callId: call.callId,
+                name: call.name,
+                result: [{ type: "object", value: r }]
+              })
+            });
+          }).catch(err => responses.push({
             type: "tool-response",
             value : new LanguageModelToolError({
               callId: call.callId,
@@ -371,14 +395,15 @@ in Espruino.API can be used as well.
       await promise;
       console.log("Response to LanguageModel:", responses);
       log("LLM Working...");
-      result = await session.prompt([
+      if (responses.length) result = await session.prompt([
         {
           role: "user",
           content: responses
         }
       ]);
+      else result = undefined; // no tools to call - assume we're done!
     }
-
+    log("LLM Finished.");
     // 6. Clean up memory when done with the session
     session.destroy();
   }
