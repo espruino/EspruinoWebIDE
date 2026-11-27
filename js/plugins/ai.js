@@ -151,7 +151,7 @@ in Espruino.API can be used as well.
       });
     },
     display : markdown => {
-      log(`Instructions:\n${Espruino.Core.HTML(markdownToHTML)}`, 'info');
+      log(`Instructions:\n${Espruino.Core.HTML.markdownToHTML(markdown)}`, 'info');
     }
   };
   /*-------------*/
@@ -291,8 +291,6 @@ in Espruino.API can be used as well.
           position: "bottom"
         },
         click: function(){
-          if (!Espruino.Core.Serial.isConnected())
-            return log("The IDE is not connected to a device. Please connect first");
           handleUserRequest("Make the LED flash on and off.");
         }
       });
@@ -317,7 +315,7 @@ in Espruino.API can be used as well.
       initialPrompts: [
         {
           role: "system",
-          content: "You are an embedded JavaScript agent controlling an Espruino Microcontroller over a REPL."
+          content: "You are an agent writing JavaScript code for an Espruino Microcontroller."
         }
       ],
       tools : tools,
@@ -339,10 +337,47 @@ in Espruino.API can be used as well.
     const session = await LanguageModel.create(options);
 
     log("LLM Processing...");
-    const result = await session.prompt(userPrompt);
-    console.log("Result from LanguageModel:", result);
-
-    log(result);
+    let result = await session.prompt(userPrompt);
+    while (result) {
+      console.log("Result from LanguageModel:", result);
+      let responses = [];
+      let promise = Promise.resolve();
+      result.forEach(r => {
+        if (r.type=="text") {
+          log("AI>"+r.value);
+        } else if (r.type=="tool-call") {
+          let call = r.value;
+          let tool = tools.find(t=>t.name==call.name);
+          promise = promise.then(() => {
+            return document.modelContext.executeTool(tool, call.arguments);
+          }).then(r => responses.push({
+            type: "tool-response",
+            value : new LanguageModelToolSuccess({
+              callId: call.callId,
+              name: call.name,
+              result: [{ type: "object", value: r }]
+            })
+          })).catch(err => responses.push({
+            type: "tool-response",
+            value : new LanguageModelToolError({
+              callId: call.callId,
+              name: call.name,
+              errorMessage: err?err.toString():"Unknown error"
+            })
+          }));
+        } else
+          log("Unknown result type "+result.type)
+      });
+      await promise;
+      console.log("Response to LanguageModel:", responses);
+      log("LLM Working...");
+      result = await session.prompt([
+        {
+          role: "user",
+          content: responses
+        }
+      ]);
+    }
 
     // 6. Clean up memory when done with the session
     session.destroy();
