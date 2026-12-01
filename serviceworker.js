@@ -1,5 +1,5 @@
 // Service worker for Offline Web IDE
-const VERSION = 'v150';
+const VERSION = 'v151';
 
 const CACHED_RESOURCES = [
   'blockly/blockly_espruino.js',
