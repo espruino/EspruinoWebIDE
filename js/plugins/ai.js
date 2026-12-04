@@ -57,7 +57,7 @@ state of the currently running program - for instance sending
 IDE's 'Save on Send' setting this is written to RAM or to flash memory. It returns a promise which
 completes with what was written to the REPL after the code has been uploaded and executed, which may include the
 Espruino welcome banner.`,
-    display: `Display a message to the user in the IDE, in which you can use to explain what has been done and how to use the code that has been created`,
+    display: `Display a message to the user in the IDE, in which you can use to explain what has been done and how to use the code that has been created. To ask a question use \`prompt\``,
     prompt: `Ask the user a question, and return the response`
   };
   const NOT_CONNECTED_MESSAGE = "The IDE is not connected to a device. Instruct the user to connect a device.";
@@ -393,7 +393,7 @@ in Espruino.API can be used as well.
         { type: "text", languages: ["en"] }
       ],
       expectedOutputs: [
-        { type: "text", languages: ["en"] },
+   //     { type: "text", languages: ["en"] },
         { type: "tool-call" }
       ],
       initialPrompts: [
