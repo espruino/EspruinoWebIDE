@@ -613,6 +613,7 @@ padding-left: 15px;
     margin-right: 16px;
     margin-top: 8px;
     margin-bottom: 8px;
+    word-wrap: anywhere;
 }
 
 /* Other notifications */

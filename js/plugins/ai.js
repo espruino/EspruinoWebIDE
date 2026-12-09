@@ -399,7 +399,11 @@ in Espruino.API can be used as well.
       initialPrompts: [
         {
           role: "system",
-          content: "You are an agent writing JavaScript code for an Espruino Microcontroller."
+          content: `You are an agent tasked with writing JavaScript code for an Espruino Microcontroller. If you need to ask the user
+something you should use the "prompt" tool to ask for more information.
+${Espruino.Core.Serial.isConnected()?`You are connected to a board and can use the "info" tool to find information about it.`:
+`You are not currently connected to a board but you can check on available boards with the "devices" tool and can connect with "connect"`}
+`
         }
       ],
       tools : tools,
@@ -428,14 +432,16 @@ in Espruino.API can be used as well.
       let promise = Promise.resolve();
       result.forEach(r => {
         if (r.type=="text") {
+          console.log("AI Text:", r.value);
           log("AI>"+r.value);
         } else if (r.type=="tool-call") {
           let call = r.value;
           let tool = tools.find(t=>t.name==call.name);
+          console.log("AI Tool call:", call.name, call.arguments);
           promise = promise.then(() => {
             return document.modelContext.executeTool(tool, call.arguments);
           }).then(r => {
-            if (t.name != "display")
+            if (tool.name != "display")
             responses.push({
               type: "tool-response",
               value : new LanguageModelToolSuccess({
