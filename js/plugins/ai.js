@@ -33,6 +33,26 @@
     Espruino.Core.Terminal.addNotification(Espruino.Core.Utils.escapeHTML(msg).replaceAll("\n","<br/>"))
   }
 
+  /* Word-wrap text so no line is longer than `width` chars. Existing newlines
+  are kept, and words longer than `width` are split */
+  function wordWrap(text, width) {
+    return text.split("\n").map(line => {
+      let lines = [], current = "";
+      line.split(/\s+/).filter(w=>w.length).forEach(word => {
+        while (word.length > width) { // split very long words
+          if (current.length) { lines.push(current); current = ""; }
+          lines.push(word.substr(0, width));
+          word = word.substr(width);
+        }
+        if (!current.length) current = word;
+        else if (current.length + 1 + word.length <= width) current += " " + word;
+        else { lines.push(current); current = word; }
+      });
+      lines.push(current);
+      return lines.join("\n");
+    }).join("\n");
+  }
+
   const DESCRIPTIONS = {
     devices : `Returns a Promise that resolves with an array of names of devices that can be connected
 to without requiring any user input. If a Bluetooth or USB device has not been previously connected to
@@ -79,10 +99,10 @@ split into parts - the text says which \`offset\` to pass to get the next part.`
 
   /*------------- Documentation search
 
-  Searches data/espruino_docs.json, which contains the API reference, tutorials,
+  Searches espruino_docs.json from the Espruino website, which contains the API reference, tutorials,
   device/module docs, board pages and examples. It is built from EspruinoDocs with:
 
-    node bin/build_ai_index.js --out=../EspruinoWebIDE/data/espruino_docs.json
+    node bin/build_ai_index.js    # writes ../espruinowebsite/www/json/espruino_docs.json
 
   It also loads espruino_faq.json from the Espruino website if it can - questions and answers
   distilled from the forum by EspruinoAITools/forum/publish.js. These are added as 'faq'
@@ -91,7 +111,7 @@ split into parts - the text says which \`offset\` to pass to get the next part.`
   The index is only downloaded and indexed the first time it's needed.
   Search is BM25 over individual API entries and page sections.
   */
-  const INDEX_URL = "data/espruino_docs.json";
+  const INDEX_URL = "https://www.espruino.com/json/espruino_docs.json";
   const FAQ_URL = "https://www.espruino.com/json/espruino_faq.json";
   const FAQ_TIMEOUT = 20000; // ms - don't hold up docs search for long if the website is slow
   const FAQ_SCORE = 0.9; // FAQ scores are scaled by this (and their own weight) so the docs rank first
@@ -516,7 +536,8 @@ otherwise at most ${FAQ_DEFAULT_MAX} are returned).
       if ((typeof text) != "string")
         return Promise.reject(new Error("`prompt` must be called with a String"));
       console.log("AI prompt", text);
-      return Espruino.Core.Terminal.showPrompt("AI> "+text.trim()+"\n");
+      Espruino.Core.Terminal.addNotification(Espruino.Core.HTML.markdownToHTML(text));
+      return Espruino.Core.Terminal.showPrompt(""); // wordWrap("AI> "+text.trim(), 60)
     },
     searchDocs : (query, options) => {
       if ((typeof query) != "string")
@@ -757,6 +778,16 @@ otherwise at most ${FAQ_DEFAULT_MAX} are returned).
 
     const modelContext = getModelContext();
     let tools = await modelContext.getTools();
+    let deviceInfo = Espruino.Core.Env.getData();
+    let initialPrompt = `You are an agent tasked with writing JavaScript code for an Espruino Microcontroller. 
+Espruino's APIs differ from Node.js and Arduino, so before writing code use the "search_docs" and "get_doc" tools
+to look up the functions, modules and wiring you need rather than guessing. Whenever possible you should upload
+and test code yourself with the "eval" or "upload" tools rather than asking the user to do it. If you have a question
+that can be answered by querying the board with the "eval" tool then you should try that before prompting the user.
+${Espruino.Core.Serial.isConnected()?`You are connected to a board ${deviceInfo.info?`(${deviceInfo.info.name})`:``} and can use the "info" tool to find information about it. Do not disconnect unless instructed.`:
+`You are not currently connected to a board but you can check on available boards with the "devices" tool and can connect with "connect".`}
+`;
+    console.log("LLM Prompt", initialPrompt);
     let options = {
       expectedInputs: [
         { type: "text", languages: ["en"] }
@@ -768,19 +799,20 @@ otherwise at most ${FAQ_DEFAULT_MAX} are returned).
       initialPrompts: [
         {
           role: "system",
-          content: `You are an agent tasked with writing JavaScript code for an Espruino Microcontroller. If you need to ask the user
-something you should use the "prompt" tool to ask for more information.
-Espruino's APIs differ from Node.js and Arduino, so before writing code use the "search_docs" and "get_doc" tools
-to look up the functions, modules and wiring you need rather than guessing.
-${Espruino.Core.Serial.isConnected()?`You are connected to a board and can use the "info" tool to find information about it.`:
-`You are not currently connected to a board but you can check on available boards with the "devices" tool and can connect with "connect"`}
-`
+          content: initialPrompt
         }
       ],
       tools : tools,
       monitor(m) {
+        let lastLoaded = 0; // e.loaded is cumulative, 0..1
         m.addEventListener('downloadprogress', (e) => {
           console.log(`LLM Downloaded ${e.loaded * 100}%`);
+          if (!Espruino.Core.Status.hasProgress())
+            Espruino.Core.Status.setStatus("Downloading LLM...", 1);
+          Espruino.Core.Status.incrementProgress(e.loaded - lastLoaded);
+          lastLoaded = e.loaded;
+          if (e.loaded >= 1)
+            Espruino.Core.Status.setStatus("LLM Downloaded.");
         });
       },
     };
@@ -792,19 +824,36 @@ ${Espruino.Core.Serial.isConnected()?`You are connected to a board and can use t
       return;
     }
 
-    log("Loading LLM...");
+    Espruino.Core.Status.setStatus("Loading AI...")
     const session = await LanguageModel.create(options);
 
-    log("LLM Processing...");
+    Espruino.Core.Status.setStatus("AI Working...")
     let result = await session.prompt(userPrompt);
     while (result) {
       console.log("Result from LanguageModel:", result);
       let responses = [];
+      let cancelled = false;
       let promise = Promise.resolve();
+      // If the model is also calling tools, any text is just commentary, not a question
+      let hasToolCall = result.some(r => r.type=="tool-call");
       result.forEach(r => {
         if (r.type=="text") {
+          /* The model often replies with plain text when it really wants an answer
+          (rather than calling the 'prompt' tool) - so treat text as a prompt and send
+          the user's reply back to the model as text */
           console.log("AI Text:", r.value);
-          log("AI>"+r.value);
+          if (!r.value || !r.value.trim()) return; // ignore empty text
+          if (hasToolCall) {
+            Espruino.API.display(r.value.trim());
+            return;
+          }
+          promise = promise.then(() => {
+            return Espruino.API.prompt(r.value);
+          }).then(reply => {
+            responses.push({ type: "text", value: (reply===undefined)?"":String(reply) });
+          }, err => {
+            cancelled = true; // user pressed Ctrl-C - stop the conversation
+          });
         } else if (r.type=="tool-call") {
           let call = r.value;
           let tool = tools.find(t=>t.name==call.name);
@@ -830,20 +879,24 @@ ${Espruino.Core.Serial.isConnected()?`You are connected to a board and can use t
             })
           }));
         } else
-          log("Unknown result type "+result.type)
+          log("Unknown result type "+r.type)
       });
       await promise;
       console.log("Response to LanguageModel:", responses);
-      log("LLM Working...");
-      if (responses.length) result = await session.prompt([
-        {
-          role: "user",
-          content: responses
-        }
-      ]);
-      else result = undefined; // no tools to call - assume we're done!
+      if (cancelled) {
+        log("AI request cancelled.");
+        result = undefined;
+      } else if (responses.length) {
+        Espruino.Core.Status.setStatus("AI Working...")
+        result = await session.prompt([
+          {
+            role: "user",
+            content: responses
+          }
+        ]);
+      } else result = undefined; // no tools to call - assume we're done!
     }
-    log("LLM Finished.");
+    Espruino.Core.Status.setStatus("AI finished...")
     // 6. Clean up memory when done with the session
     session.destroy();
   }
