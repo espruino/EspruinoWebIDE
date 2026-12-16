@@ -19,11 +19,27 @@
   function markdownToHTML(markdown) {
     var html = markdown;
     //console.log(JSON.stringify(html));
+    /* Pull out code first (and put it back at the end) so the code itself
+    isn't mangled by the other replacements. \u0000 never appears in normal text */
+    var code = [];
+    function stash(h) { code.push(h); return "\u0000"+(code.length-1)+"\u0000"; }
+    // fenced code blocks: ```lang\n...\n``` (lang optional)
+    html = html.replace(/```[ \t]*[\w+-]*[ \t]*\n([\s\S]*?)\n?[ \t]*```/g, function(m, c) {
+      return stash("<pre class=\"code\">"+Espruino.Core.Utils.escapeHTML(c, false)+"</pre>");
+    });
+    // inline code: ```code``` or `code`
+    html = html.replace(/```([^\n]*?)```|`([^`\n]+)`/g, function(m, a, b) {
+      return stash("<span class=\"code\">"+Espruino.Core.Utils.escapeHTML(a!==undefined?a:b, false)+"</span>");
+    });
+    // '# heading', '## heading', '### heading' (optional closing #s)
+    html = html.replace(/^(#{1,3})[ \t]+([^\n]*?)[ \t]*#*[ \t]*(\n|$)/gm, function(m, hashes, text) {
+      return "<h"+hashes.length+">"+text+"</h"+hashes.length+">";
+    });
     html = html.replace(/([^\n]*)\n=====*\n/g, "<h1>$1</h1>"); // heading 1
     html = html.replace(/([^\n]*)\n-----*\n/g, "<h2>$1</h2>"); // heading 2
     html = html.replace(/\n\s*\n/g, "\n<br/><br/>\n"); // newlines
     html = html.replace(/\*\*(.*)\*\*/g, "<strong>$1</strong>"); // bold
-    html = html.replace(/```(.*)```/g, "<span class=\"code\">$1</span>"); // code
+    html = html.replace(/\u0000(\d+)\u0000/g, function(m, n) { return code[n]; }); // restore code
     //console.log(JSON.stringify(html));
     return html;
   };

@@ -33,26 +33,6 @@
     Espruino.Core.Terminal.addNotification(Espruino.Core.Utils.escapeHTML(msg).replaceAll("\n","<br/>"))
   }
 
-  /* Word-wrap text so no line is longer than `width` chars. Existing newlines
-  are kept, and words longer than `width` are split */
-  function wordWrap(text, width) {
-    return text.split("\n").map(line => {
-      let lines = [], current = "";
-      line.split(/\s+/).filter(w=>w.length).forEach(word => {
-        while (word.length > width) { // split very long words
-          if (current.length) { lines.push(current); current = ""; }
-          lines.push(word.substr(0, width));
-          word = word.substr(width);
-        }
-        if (!current.length) current = word;
-        else if (current.length + 1 + word.length <= width) current += " " + word;
-        else { lines.push(current); current = word; }
-      });
-      lines.push(current);
-      return lines.join("\n");
-    }).join("\n");
-  }
-
   const DESCRIPTIONS = {
     devices : `Returns a Promise that resolves with an array of names of devices that can be connected
 to without requiring any user input. If a Bluetooth or USB device has not been previously connected to
@@ -537,7 +517,7 @@ otherwise at most ${FAQ_DEFAULT_MAX} are returned).
         return Promise.reject(new Error("`prompt` must be called with a String"));
       console.log("AI prompt", text);
       Espruino.Core.Terminal.addNotification(Espruino.Core.HTML.markdownToHTML(text));
-      return Espruino.Core.Terminal.showPrompt(""); // wordWrap("AI> "+text.trim(), 60)
+      return Espruino.Core.Terminal.showPrompt("AI>"); // Espruino.Core.Utils.wordWrap("AI> "+text.trim(), 60)
     },
     searchDocs : (query, options) => {
       if ((typeof query) != "string")
@@ -779,7 +759,7 @@ otherwise at most ${FAQ_DEFAULT_MAX} are returned).
     const modelContext = getModelContext();
     let tools = await modelContext.getTools();
     let deviceInfo = Espruino.Core.Env.getData();
-    let initialPrompt = `You are an agent tasked with writing JavaScript code for an Espruino Microcontroller. 
+    let initialPrompt = `You are an agent tasked with writing JavaScript code for an Espruino Microcontroller.
 Espruino's APIs differ from Node.js and Arduino, so before writing code use the "search_docs" and "get_doc" tools
 to look up the functions, modules and wiring you need rather than guessing. Whenever possible you should upload
 and test code yourself with the "eval" or "upload" tools rather than asking the user to do it. If you have a question
@@ -848,6 +828,7 @@ ${Espruino.Core.Serial.isConnected()?`You are connected to a board ${deviceInfo.
             return;
           }
           promise = promise.then(() => {
+            Espruino.Core.Status.setStatus("AI waiting for user input...");
             return Espruino.API.prompt(r.value);
           }).then(reply => {
             responses.push({ type: "text", value: (reply===undefined)?"":String(reply) });
@@ -855,6 +836,7 @@ ${Espruino.Core.Serial.isConnected()?`You are connected to a board ${deviceInfo.
             cancelled = true; // user pressed Ctrl-C - stop the conversation
           });
         } else if (r.type=="tool-call") {
+          Espruino.Core.Status.setStatus("AI using tools...");
           let call = r.value;
           let tool = tools.find(t=>t.name==call.name);
           console.log("AI Tool call:", call.name, call.arguments);
@@ -896,7 +878,7 @@ ${Espruino.Core.Serial.isConnected()?`You are connected to a board ${deviceInfo.
         ]);
       } else result = undefined; // no tools to call - assume we're done!
     }
-    Espruino.Core.Status.setStatus("AI finished...")
+    Espruino.Core.Status.setStatus("AI finished.")
     // 6. Clean up memory when done with the session
     session.destroy();
   }

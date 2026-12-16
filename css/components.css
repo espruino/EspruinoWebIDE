@@ -616,6 +616,26 @@ padding-left: 15px;
     word-wrap: anywhere;
 }
 
+/* Code from markdownToHTML in notifications/tutorials */
+.notification_text .code {
+    background-color : #333;
+    border: 1px solid #888;
+    border-radius: 5px;
+    padding: 2px;
+    font-family: monospace;
+}
+.notification_text pre.code,
+.tutorial_text pre.code {
+    display: block;
+    white-space: pre;
+    overflow-x: auto;
+    word-wrap: normal;
+    padding: 8px;
+    margin: 4px 0px;
+    font-family: monospace;
+    font-weight: normal;
+}
+
 /* Other notifications */
 .terminal-status-container {
   min-height: 34px;
