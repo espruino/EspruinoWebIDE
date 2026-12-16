@@ -120,24 +120,33 @@ split into parts - the text says which \`offset\` to pass to get the next part.`
     return out;
   }
 
-  /* Split a page's markdown into sections at '---'/'===' underlined or '#' headings */
+  /* Split a page's markdown into sections at '---'/'===' underlined or '#' headings.
+  Each section has its own `text`, and `full` - its text plus any sub-sections (eg. a
+  'Software' heading followed straight away by 'Try 1', 'Try 2'...) */
   function splitSections(text) {
-    const sections = [{ title: "", lines: [] }];
+    const sections = [{ title: "", level: 0, lines: [] }];
     const lines = text.split("\n");
     let inCode = false;
     for (let i = 0; i < lines.length; i++) {
       const l = lines[i];
       if (l.startsWith("```")) inCode = !inCode;
-      let heading;
+      let heading, level;
       if (!inCode) {
-        const atx = l.match(/^#{1,6}\s+(.*)/);
-        if (atx) heading = atx[1];
-        else if (l.trim() && !l.startsWith("|") && /^(-{3,}|={3,})\s*$/.test(lines[i + 1] || "")) { heading = l; i++; }
+        const atx = l.match(/^(#{1,6})\s+(.*)/);
+        if (atx) { heading = atx[2]; level = atx[1].length; }
+        else if (l.trim() && !l.startsWith("|") && /^(-{3,}|={3,})\s*$/.test(lines[i + 1] || "")) { heading = l; level = lines[i + 1][0] == "=" ? 1 : 2; i++; }
       }
-      if (heading) sections.push({ title: heading.replace(/<[^>]+>/g, "").replace(/[#*`]/g, "").trim(), lines: [] });
+      if (heading) sections.push({ title: heading.replace(/<[^>]+>/g, "").replace(/[#*`]/g, "").trim(), level, lines: [] });
       else sections[sections.length - 1].lines.push(l);
     }
-    return sections.map(s => ({ title: s.title, text: s.lines.join("\n").trim() })).filter(s => s.title || s.text);
+    const out = sections.map(s => ({ title: s.title, level: s.level, text: s.lines.join("\n").trim() })).filter(s => s.title || s.text);
+    out.forEach((s, i) => {
+      const parts = [s.text];
+      for (let j = i + 1; j < out.length && out[j].level > s.level; j++)
+        parts.push("#".repeat(Math.min(out[j].level, 6)) + " " + out[j].title + "\n\n" + out[j].text);
+      s.full = parts.filter(Boolean).join("\n\n");
+    });
+    return out;
   }
 
   function buildDocsIndex(data) {
@@ -150,10 +159,13 @@ split into parts - the text says which \`offset\` to pass to get the next part.`
       const sections = (doc.type == "api" || doc.type == "class" || doc.type == "faq") ? [{ title: "", text: doc.text }] : splitSections(doc.text);
       doc.sections = sections;
       sections.forEach(section => {
+        if (!section.text) return; // just a heading - its sub-sections are indexed instead
         const tokens = [];
         // weight titles and keywords by repeating them
         for (let i = 0; i < 3; i++) tokenize(doc.title, tokens);
         for (let i = 0; i < 2; i++) tokenize(doc.keywords + " " + section.title, tokens);
+        // questions this section answers, from EspruinoAITools/docs/questions.js (only used for search)
+        if (doc.questions && doc.questions[section.title]) tokenize(doc.questions[section.title], tokens);
         tokenize(section.text, tokens);
         const tf = new Map();
         tokens.forEach(t => tf.set(t, (tf.get(t) || 0) + 1));
@@ -333,7 +345,7 @@ split into parts - the text says which \`offset\` to pass to get the next part.`
       let text = doc.text, title = doc.title;
       if (hash) {
         const section = doc.sections.find(s => s.title.toLowerCase() == hash) || doc.sections.find(s => s.title.toLowerCase().includes(hash));
-        if (section) { text = section.text; title += " > " + section.title; hash = section.title; }
+        if (section) { text = section.full || section.text; title += " > " + section.title; hash = section.title; }
         else note = `No section ${JSON.stringify(hash)} - showing the whole page. Sections: ` + doc.sections.map(s => s.title).filter(Boolean).join(", ");
       }
       const maxLength = Math.max(parseInt(options.maxLength) || DEFAULT_MAX_LENGTH, 500);
