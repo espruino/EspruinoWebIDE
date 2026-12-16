@@ -58,9 +58,300 @@ IDE's 'Save on Send' setting this is written to RAM or to flash memory. It retur
 completes with what was written to the REPL after the code has been uploaded and executed, which may include the
 Espruino welcome banner.`,
     display: `Display a message to the user in the IDE, in which you can use to explain what has been done and how to use the code that has been created. To ask a question use \`prompt\``,
-    prompt: `Ask the user a question, and return the response`
+    prompt: `Ask the user a question, and return the response`,
+    search_docs: `Search the Espruino documentation (the API reference, tutorials, docs for hardware and modules,
+board pages, examples and answers distilled from the community forum) and return a Promise that resolves with an array of results, each with an \`id\`,
+\`type\`, \`title\`, \`url\` and a short \`snippet\`. Espruino is not Node.js or Arduino and its APIs differ, so use this
+to find the right functions, modules and wiring before writing code rather than guessing. Pass a result's
+\`id\` to \`get_doc\` to read the whole entry. Results with type \`faq\` are answers from the forum: useful for
+problems, wiring and 'how do I...' questions, but they may be out of date, so check functions against the API reference.`,
+    get_doc: `Return a Promise that resolves with the full text of an entry in the Espruino documentation. \`id\`
+is an id from \`search_docs\` (eg. \`api:Graphics.drawString\`, \`class:Storage\`, \`page:BME280\` or one section of a page like
+\`page:Graphics#Fonts\`) or simply a name such as \`setWatch\`, \`g.drawString\`, \`Storage\` or \`Puck.js\`. Long entries are
+split into parts - the text says which \`offset\` to pass to get the next part.`
   };
+  /* WebMCP: current spec uses document.modelContext, earlier drafts (and Chrome 146-149
+  behind the flag) use navigator.modelContext */
+  function getModelContext() {
+    return document.modelContext || navigator.modelContext;
+  }
   const NOT_CONNECTED_MESSAGE = "The IDE is not connected to a device. Instruct the user to connect a device.";
+
+  /*------------- Documentation search
+
+  Searches data/espruino_docs.json, which contains the API reference, tutorials,
+  device/module docs, board pages and examples. It is built from EspruinoDocs with:
+
+    node bin/build_ai_index.js --out=../EspruinoWebIDE/data/espruino_docs.json
+
+  It also loads espruino_faq.json from the Espruino website if it can - questions and answers
+  distilled from the forum by EspruinoAITools/forum/publish.js. These are added as 'faq'
+  entries. If it can't be loaded, search quietly carries on with just the docs.
+
+  The index is only downloaded and indexed the first time it's needed.
+  Search is BM25 over individual API entries and page sections.
+  */
+  const INDEX_URL = "data/espruino_docs.json";
+  const FAQ_URL = "https://www.espruino.com/json/espruino_faq.json";
+  const FAQ_TIMEOUT = 20000; // ms - don't hold up docs search for long if the website is slow
+  const FAQ_SCORE = 0.9; // FAQ scores are scaled by this (and their own weight) so the docs rank first
+  const FAQ_DEFAULT_MAX = 3; // most FAQ results returned unless type includes 'faq'
+  const DEFAULT_MAX_LENGTH = 8000; // characters returned by getDoc before paging
+  const STOPWORDS = new Set("a an and are as at be by can do does for from how i if in into is it of on or so that the then this to use using what when where which with you your".split(" "));
+
+  let docsIndexPromise;
+  let docsIndex; // { info, docs, byId, units, postings, avgLen }
+
+  /* Turn text into search tokens. Identifiers are kept whole and also split on
+  camelCase/underscores, so 'drawString' matches 'drawstring', 'draw' and 'string' */
+  function tokenize(text, out) {
+    out = out || [];
+    function add(w) {
+      if (w.length < 2 || STOPWORDS.has(w)) return;
+      if (w.length > 3 && w.endsWith("s") && !w.endsWith("ss")) w = w.slice(0, -1); // very simple plural stemming
+      out.push(w);
+    }
+    text.replace(/[A-Za-z0-9_$]+/g, w => {
+      add(w.toLowerCase());
+      const parts = w.split(/_|(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])/);
+      if (parts.length > 1) parts.forEach(p => add(p.toLowerCase()));
+      return "";
+    });
+    return out;
+  }
+
+  /* Split a page's markdown into sections at '---'/'===' underlined or '#' headings */
+  function splitSections(text) {
+    const sections = [{ title: "", lines: [] }];
+    const lines = text.split("\n");
+    let inCode = false;
+    for (let i = 0; i < lines.length; i++) {
+      const l = lines[i];
+      if (l.startsWith("```")) inCode = !inCode;
+      let heading;
+      if (!inCode) {
+        const atx = l.match(/^#{1,6}\s+(.*)/);
+        if (atx) heading = atx[1];
+        else if (l.trim() && !l.startsWith("|") && /^(-{3,}|={3,})\s*$/.test(lines[i + 1] || "")) { heading = l; i++; }
+      }
+      if (heading) sections.push({ title: heading.replace(/<[^>]+>/g, "").replace(/[#*`]/g, "").trim(), lines: [] });
+      else sections[sections.length - 1].lines.push(l);
+    }
+    return sections.map(s => ({ title: s.title, text: s.lines.join("\n").trim() })).filter(s => s.title || s.text);
+  }
+
+  function buildDocsIndex(data) {
+    const docs = data.docs;
+    const byId = new Map();
+    const units = []; // searchable chunks: { doc, section, text, len }
+    const postings = new Map(); // token -> [unitIndex, termFrequency, ...]
+    docs.forEach(doc => {
+      byId.set(doc.id.toLowerCase(), doc);
+      const sections = (doc.type == "api" || doc.type == "class" || doc.type == "faq") ? [{ title: "", text: doc.text }] : splitSections(doc.text);
+      doc.sections = sections;
+      sections.forEach(section => {
+        const tokens = [];
+        // weight titles and keywords by repeating them
+        for (let i = 0; i < 3; i++) tokenize(doc.title, tokens);
+        for (let i = 0; i < 2; i++) tokenize(doc.keywords + " " + section.title, tokens);
+        tokenize(section.text, tokens);
+        const tf = new Map();
+        tokens.forEach(t => tf.set(t, (tf.get(t) || 0) + 1));
+        const u = units.length;
+        units.push({ doc, section, len: tokens.length });
+        tf.forEach((count, t) => {
+          let p = postings.get(t);
+          if (!p) postings.set(t, p = []);
+          p.push(u, count);
+        });
+      });
+    });
+    const avgLen = units.reduce((a, u) => a + u.len, 0) / units.length;
+    docsIndex = { info: { built: data.built, espruino_version: data.espruino_version, entries: docs.length, faq_built: data.faq_built }, docs, byId, units, postings, avgLen };
+    return docsIndex;
+  }
+
+  function fetchJSON(url, timeout) {
+    return new Promise((resolve, reject) => {
+      const xhr = new XMLHttpRequest();
+      xhr.open("GET", url, true);
+      if (timeout) xhr.timeout = timeout;
+      xhr.ontimeout = () => reject(new Error("Timed out loading " + url));
+      xhr.onload = () => {
+        if (xhr.status >= 400) return reject(new Error("Couldn't load " + url + " (HTTP " + xhr.status + ")"));
+        try { resolve(JSON.parse(xhr.responseText)); } catch (e) { reject(e); }
+      };
+      xhr.onerror = () => reject(new Error("Couldn't load " + url));
+      xhr.send();
+    });
+  }
+
+  /* Turn a forum FAQ item into a doc */
+  function faqToDoc(it) {
+    const text = `Q: ${it.q}\n\n${it.a}` +
+      (it.code ? "\n\n```\n" + it.code + "\n```" : "") +
+      (it.boards ? `\n\nBoards: ${it.boards.join(", ")}` : "") +
+      (it.firmware ? `\nFirmware: ${it.firmware}` : "") +
+      `\n\nFrom the forum thread "${it.thread}" (${it.date}${it.answered_by == "gordon" ? ", answered by Espruino's creator" : ""}). ` +
+      "This was summarised automatically and may be out of date - check functions against the API reference.";
+    return { id: it.id, type: "faq", title: it.q, url: it.url, keywords: it.keywords || "", text, w: it.w || 1 };
+  }
+
+  /** Load the docs index (only fetched once). Returns a Promise */
+  function loadDocs() {
+    if (docsIndex) return Promise.resolve(docsIndex);
+    if (!docsIndexPromise) docsIndexPromise = Promise.all([
+      fetchJSON(INDEX_URL),
+      // Optional - if it's missing or offline, just use the docs
+      fetchJSON(FAQ_URL, FAQ_TIMEOUT).then(faq => faq && Array.isArray(faq.items) ? faq : undefined).catch(() => undefined)
+    ]).then(([data, faq]) => {
+      if (faq) {
+        data.docs = data.docs.concat(faq.items.map(faqToDoc));
+        data.faq_built = faq.built;
+      }
+      return buildDocsIndex(data);
+    }).catch(e => { docsIndexPromise = undefined; throw e; });
+    return docsIndexPromise;
+  }
+
+  function lastPart(name) {
+    return name.toLowerCase().replace(/ (event|constructor)$/, "").replace(/\(.*$/, "").split(".").pop();
+  }
+
+  function makeSnippet(unit, terms) {
+    const text = unit.section.text;
+    if (unit.doc.type == "api") { // the call signature plus the first sentence of the description
+      const call = (text.match(/^Call: (.*)$/m) || [])[1] || "";
+      const desc = text.split(/\n\n/).find((p, i) => i > 0 && !/^(Parameters|Returns|Call):?/.test(p)) || "";
+      return (call + "\n" + desc.split(/(?<=\.)\s/)[0]).trim().substr(0, 300);
+    }
+    if (unit.doc.type == "faq") { // the start of the answer
+      const answer = text.split("\n\n")[1] || "";
+      return answer.replace(/\s+/g, " ").substr(0, 240) + (answer.length > 240 ? "..." : "");
+    }
+    const lower = text.toLowerCase();
+    let pos = -1;
+    terms.forEach(t => { const p = lower.indexOf(t); if (p >= 0 && (pos < 0 || p < pos)) pos = p; });
+    const start = Math.max(0, pos - 80);
+    return ((start > 0 ? "..." : "") + text.substr(start, 240).replace(/\s+/g, " ").trim() + (start + 240 < text.length ? "..." : ""));
+  }
+
+  /** Search the docs. Options: { type : "api"|"tutorial"|"device"|"faq"|... (comma separated), limit : 8 }.
+  Returns a Promise of [{ id, type, title, url, snippet }] - pass id to getDoc for the full text */
+  function searchDocs(query, options) {
+    options = options || {};
+    return loadDocs().then(idx => {
+      const limit = Math.min(Math.max(parseInt(options.limit) || 8, 1), 30);
+      let types = options.type ? String(options.type).toLowerCase().split(/[\s,]+/).filter(Boolean) : undefined;
+      if (types && types.includes("api")) types.push("class");
+      if (types && types.includes("all")) types = undefined;
+      const terms = [...new Set(tokenize(query))];
+      const scores = new Map();
+      const N = idx.units.length, k1 = 1.2, b = 0.75;
+      terms.forEach(t => {
+        const p = idx.postings.get(t);
+        if (!p) return;
+        const df = p.length / 2;
+        const idf = Math.log(1 + (N - df + 0.5) / (df + 0.5));
+        for (let i = 0; i < p.length; i += 2) {
+          const u = idx.units[p[i]], tf = p[i + 1];
+          const s = idf * tf * (k1 + 1) / (tf + k1 * (1 - b + b * u.len / idx.avgLen));
+          scores.set(p[i], (scores.get(p[i]) || 0) + (u.doc.type == "faq" ? s * FAQ_SCORE * u.doc.w : s));
+        }
+      });
+      // Boost exact name matches - eg. 'setWatch', 'g.drawString', 'Puck.js'
+      const words = query.toLowerCase().split(/[\s,;]+/).map(w => w.replace(/^[^\w$]+|[^\w$]+$/g, "")).filter(Boolean);
+      if (words.length <= 4) idx.units.forEach((u, i) => {
+        if (u.section.title || u.doc.type == "faq") return;
+        const name = u.doc.id.substr(u.doc.id.indexOf(":") + 1).toLowerCase().replace(/ (event|constructor)$/, "");
+        if (words.some(w => w == name || u.doc.title.toLowerCase() == w)) scores.set(i, (scores.get(i) || 0) + 20);
+        else if (u.doc.type == "api" && words.some(w => lastPart(w) == lastPart(name))) scores.set(i, (scores.get(i) || 0) + 8);
+      });
+      const ranked = [...scores].sort((a, b) => b[1] - a[1]);
+      const results = [], seen = new Map();
+      const maxFaq = types && types.includes("faq") ? limit : FAQ_DEFAULT_MAX;
+      let faqCount = 0;
+      for (const [u, score] of ranked) {
+        const unit = idx.units[u];
+        if (types && !types.includes(unit.doc.type)) continue;
+        if (unit.doc.type == "faq" && faqCount++ >= maxFaq) continue;
+        const n = seen.get(unit.doc) || 0; // at most 2 sections from any one page
+        if (n >= 2) continue;
+        seen.set(unit.doc, n + 1);
+        results.push({
+          id: unit.doc.id + (unit.section.title ? "#" + unit.section.title : ""),
+          type: unit.doc.type,
+          title: unit.doc.title + (unit.section.title ? " > " + unit.section.title : ""),
+          url: unit.doc.url,
+          snippet: makeSnippet(unit, terms),
+          score: Math.round(score * 10) / 10
+        });
+        if (results.length >= limit) break;
+      }
+      return results;
+    });
+  }
+
+  /* Find a doc from an id or a loose name ('setWatch', 'g.drawString', 'Graphics', 'Puck.js', 'BME280') */
+  function resolveDoc(idx, name) {
+    const q = name.trim().replace(/\(.*\)$/, "").replace(/^require\(["']([^"']+)["']\)\./, "$1.");
+    const lower = q.toLowerCase();
+    const candidates = q.includes(":") ? [lower] : [];
+    ["api:", "class:", "page:"].forEach(p => candidates.push(p + lower, p + lower + " event", p + lower + " constructor"));
+    if (/^g\./i.test(q)) candidates.push("api:graphics." + lower.substr(2)); // 'g' is the usual Graphics instance
+    for (const c of candidates) if (idx.byId.has(c)) return { doc: idx.byId.get(c) };
+    const page = idx.docs.find(d => d.type != "api" && d.title.toLowerCase() == lower);
+    if (page) return { doc: page };
+    if (q.includes(".")) { // eg. 'myI2C.writeTo' -> the API entries called 'writeTo'
+      const matches = idx.docs.filter(d => d.type == "api" && lastPart(d.id) == lastPart(q));
+      if (matches.length) return { doc: matches[0], note: matches.length > 1 ? "Other matches: " + matches.slice(1).map(d => d.id).join(", ") : undefined };
+    }
+  }
+
+  /** Get the full text of a doc. `id` is from search results (eg 'api:Graphics.drawString',
+  'page:BME280', 'page:Graphics#Fonts') or a name like 'setWatch' or 'Puck.js'. Long text is
+  split into parts - use options.offset to get the next one.
+  Returns a Promise of a String */
+  function getDoc(id, options) {
+    options = options || {};
+    return loadDocs().then(idx => {
+      if (typeof id != "string" || !id.trim()) throw new Error("get_doc needs an id or name");
+      let hash = "";
+      let base = id;
+      const h = id.indexOf("#");
+      if (h > 0) { base = id.substr(0, h); hash = id.substr(h + 1).trim().toLowerCase(); }
+      let found = resolveDoc(idx, base), note;
+      if (!found) {
+        return searchDocs(id, { limit: 5 }).then(results => {
+          if (!results.length) return `Nothing found for ${JSON.stringify(id)}. Try search_docs with different words.`;
+          return `No exact match for ${JSON.stringify(id)}. The closest matches are:\n` +
+            results.map(r => `* ${r.id} - ${r.title}`).join("\n") + "\n\nCall get_doc with one of these ids.";
+        });
+      }
+      const doc = found.doc;
+      note = found.note;
+      let text = doc.text, title = doc.title;
+      if (hash) {
+        const section = doc.sections.find(s => s.title.toLowerCase() == hash) || doc.sections.find(s => s.title.toLowerCase().includes(hash));
+        if (section) { text = section.text; title += " > " + section.title; hash = section.title; }
+        else note = `No section ${JSON.stringify(hash)} - showing the whole page. Sections: ` + doc.sections.map(s => s.title).filter(Boolean).join(", ");
+      }
+      const maxLength = Math.max(parseInt(options.maxLength) || DEFAULT_MAX_LENGTH, 500);
+      const offset = Math.max(parseInt(options.offset) || 0, 0);
+      let out = `# ${title}\nID: ${doc.id}${hash && !note ? "#" + hash : ""}\nURL: ${doc.url}\n` + (note ? note + "\n" : "") + "\n";
+      if (offset >= text.length) return out + `[Offset ${offset} is past the end - the text is ${text.length} characters long]`;
+      let part = text.substr(offset, maxLength);
+      const end = offset + part.length;
+      if (end < text.length) {
+        const brk = part.lastIndexOf("\n\n");
+        if (brk > maxLength / 2) part = part.substr(0, brk); // break between paragraphs
+        out += (offset ? `[...continuing from offset ${offset}]\n\n` : "") + part +
+          `\n\n[Truncated - ${text.length - offset - part.length} more characters. Call get_doc again with offset=${offset + part.length} to read more` +
+          (doc.sections.length > 2 ? `, or request one section with id "${doc.id}#Section" where Section is one of: ${doc.sections.map(s => s.title).filter(Boolean).join(", ")}` : "") + "]";
+      } else out += (offset ? `[...continuing from offset ${offset}]\n\n` : "") + part;
+      return out;
+    });
+  }
 
   /** Generic API. Also useful for AIs like Claude that don't yet support WebMCP */
   Espruino.API = {
@@ -76,6 +367,10 @@ in Espruino.API can be used as well.
 * \`Espruino.API.upload(javascript_string)\` ${DESCRIPTIONS.upload}
 * \`Espruino.API.display(markdown)\` ${DESCRIPTIONS.display}
 * \`Espruino.API.prompt(text)\` ${DESCRIPTIONS.prompt}
+* \`Espruino.API.searchDocs(query, {type, limit})\` ${DESCRIPTIONS.search_docs} \`type\` (optional) limits
+results to \`api\`, \`tutorial\`, \`device\`, \`module\`, \`board\`, \`info\`, \`example\` or \`faq\` (forum answers -
+otherwise at most ${FAQ_DEFAULT_MAX} are returned).
+* \`Espruino.API.getDoc(id, {offset})\` ${DESCRIPTIONS.get_doc}
 `,
     devices : () => new Promise(resolve => {
       Espruino.Core.Serial.getPorts(devices => {
@@ -210,6 +505,16 @@ in Espruino.API can be used as well.
         return Promise.reject(new Error("`prompt` must be called with a String"));
       console.log("AI prompt", text);
       return Espruino.Core.Terminal.showPrompt("AI> "+text.trim()+"\n");
+    },
+    searchDocs : (query, options) => {
+      if ((typeof query) != "string")
+        return Promise.reject(new Error("`searchDocs` must be called with a String"));
+      return searchDocs(query, options);
+    },
+    getDoc : (id, options) => {
+      if ((typeof id) != "string")
+        return Promise.reject(new Error("`getDoc` must be called with a String"));
+      return getDoc(id, options);
     }
   };
   /*-------------*/
@@ -217,13 +522,12 @@ in Espruino.API can be used as well.
   let toolsController;
 
   function init() {
-    // Adding MCP tools. Current spec uses document.modelContext, earlier
-    // drafts (and Chrome 146-149 behind the flag) use navigator.modelContext
-    const modelContext = document.modelContext || navigator.modelContext;
+    // Adding MCP tools
+    const modelContext = getModelContext();
     if (!modelContext) {
-      console.log("No document.modelContext - WebMCP AI extensions not loaded, but `Espruino.API` can still be used by AI");
+      console.log("No modelContext - WebMCP AI extensions not loaded, but `Espruino.API` can still be used by AI");
     } else {
-      document.modelContext.registerTool({
+      modelContext.registerTool({
         name: 'devices',
         description: DESCRIPTIONS.devices,
         inputSchema: {
@@ -241,7 +545,7 @@ in Espruino.API can be used as well.
         },
         execute: async () => Espruino.API.devices(),
       });
-      document.modelContext.registerTool({
+      modelContext.registerTool({
         name: 'connect',
         description: DESCRIPTIONS.connect,
         inputSchema: {
@@ -257,7 +561,7 @@ in Espruino.API can be used as well.
         },
         execute: async ({device_name}) => Espruino.API.connect(device_name),
       });
-      document.modelContext.registerTool({
+      modelContext.registerTool({
         name: 'disconnect',
         description: DESCRIPTIONS.disconnect,
         inputSchema: {
@@ -270,7 +574,7 @@ in Espruino.API can be used as well.
         },
         execute: async () => Espruino.API.disconnect(),
       });
-      document.modelContext.registerTool({
+      modelContext.registerTool({
         name: 'info',
         description: DESCRIPTIONS.info,
         inputSchema: {
@@ -287,7 +591,7 @@ in Espruino.API can be used as well.
         },
         execute: async () => Espruino.API.info(),
       });
-      document.modelContext.registerTool({
+      modelContext.registerTool({
         name: 'eval',
         description: DESCRIPTIONS.eval,
         inputSchema: {
@@ -308,7 +612,7 @@ in Espruino.API can be used as well.
         },
         execute: async ({ js }) => await Espruino.API.eval(js)
       });
-      document.modelContext.registerTool({
+      modelContext.registerTool({
         name: 'upload',
         description: DESCRIPTIONS.upload,
         inputSchema: {
@@ -329,7 +633,7 @@ in Espruino.API can be used as well.
         },
         execute: async ({ js }) => await Espruino.API.upload(js)
       });
-      document.modelContext.registerTool({
+      modelContext.registerTool({
         name: 'display',
         description: DESCRIPTIONS.display,
         inputSchema: {
@@ -345,7 +649,7 @@ in Espruino.API can be used as well.
         },
         execute: async ({ instructions }) => await Espruino.API.display(instructions),
       });
-      document.modelContext.registerTool({
+      modelContext.registerTool({
         name: 'prompt',
         description: DESCRIPTIONS.prompt,
         inputSchema: {
@@ -361,9 +665,61 @@ in Espruino.API can be used as well.
         },
         execute: async ({ instructions }) => await Espruino.API.prompt(instructions),
       });
+      modelContext.registerTool({
+        name: 'search_docs',
+        description: DESCRIPTIONS.search_docs,
+        inputSchema: {
+          type: 'object',
+          properties: {
+            query: { type: 'string', description: "What to search for - function names (eg. 'setWatch', 'g.drawString'), part numbers (eg. 'BME280') or a few keywords (eg. 'deep sleep puck.js')" },
+            type: { type: 'string', enum: ['all', 'api', 'tutorial', 'device', 'module', 'board', 'info', 'example', 'faq'], description: "Optional: only return this kind of result. 'api' is the built-in function reference, 'device' is drivers for external hardware, 'faq' is answers from the forum (otherwise at most " + FAQ_DEFAULT_MAX + " are returned)" },
+            limit: { type: 'integer', description: "Optional: maximum number of results (default 8)" }
+          },
+          required: ['query'],
+        },
+        outputSchema: {
+          type: "array",
+          items: {
+            type: "object",
+            properties: {
+              id: { type: "string", description: "Pass this to get_doc for the full text" },
+              type: { type: "string" },
+              title: { type: "string" },
+              url: { type: "string" },
+              snippet: { type: "string" }
+            }
+          }
+        },
+        annotations: {
+          readOnlyHint: true,
+          consequentialHint: false
+        },
+        execute: async ({ query, type, limit }) => await Espruino.API.searchDocs(query, { type, limit }),
+      });
+      modelContext.registerTool({
+        name: 'get_doc',
+        description: DESCRIPTIONS.get_doc,
+        inputSchema: {
+          type: 'object',
+          properties: {
+            id: { type: 'string', description: "An id from search_docs, or a function/class/page name" },
+            offset: { type: 'integer', description: "Optional: character offset to continue reading a long entry from" }
+          },
+          required: ['id'],
+        },
+        outputSchema: {
+          type: "string",
+          description: "Markdown text of the documentation entry",
+        },
+        annotations: {
+          readOnlyHint: true,
+          consequentialHint: false
+        },
+        execute: async ({ id, offset }) => await Espruino.API.getDoc(id, { offset }),
+      });
     }
     // Add AI icon (if on device AI possible)
-    if (document.modelContext && ('LanguageModel' in globalThis) && Espruino.Config.AI_BETA) {
+    if (modelContext && ('LanguageModel' in globalThis) && Espruino.Config.AI_BETA) {
       Espruino.Core.App.addIcon({
         id: "ai",
         icon: "star",
@@ -387,7 +743,8 @@ in Espruino.API can be used as well.
       return;
     }
 
-    let tools = await document.modelContext.getTools();
+    const modelContext = getModelContext();
+    let tools = await modelContext.getTools();
     let options = {
       expectedInputs: [
         { type: "text", languages: ["en"] }
@@ -401,6 +758,8 @@ in Espruino.API can be used as well.
           role: "system",
           content: `You are an agent tasked with writing JavaScript code for an Espruino Microcontroller. If you need to ask the user
 something you should use the "prompt" tool to ask for more information.
+Espruino's APIs differ from Node.js and Arduino, so before writing code use the "search_docs" and "get_doc" tools
+to look up the functions, modules and wiring you need rather than guessing.
 ${Espruino.Core.Serial.isConnected()?`You are connected to a board and can use the "info" tool to find information about it.`:
 `You are not currently connected to a board but you can check on available boards with the "devices" tool and can connect with "connect"`}
 `
@@ -439,7 +798,7 @@ ${Espruino.Core.Serial.isConnected()?`You are connected to a board and can use t
           let tool = tools.find(t=>t.name==call.name);
           console.log("AI Tool call:", call.name, call.arguments);
           promise = promise.then(() => {
-            return document.modelContext.executeTool(tool, call.arguments);
+            return modelContext.executeTool(tool, call.arguments);
           }).then(r => {
             if (tool.name != "display")
             responses.push({
