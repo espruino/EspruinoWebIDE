@@ -96,6 +96,7 @@ split into parts - the text says which \`offset\` to pass to get the next part.`
   const FAQ_TIMEOUT = 20000; // ms - don't hold up docs search for long if the website is slow
   const FAQ_SCORE = 0.9; // FAQ scores are scaled by this (and their own weight) so the docs rank first
   const FAQ_DEFAULT_MAX = 3; // most FAQ results returned unless type includes 'faq'
+  const QUESTION_WEIGHT = 2; // how much a match in a section's questions (made by EspruinoAITools/docs/questions.js) counts, vs its text
   const DEFAULT_MAX_LENGTH = 8000; // characters returned by getDoc before paging
   const STOPWORDS = new Set("a an and are as at be by can do does for from how i if in into is it of on or so that the then this to use using what when where which with you your".split(" "));
 
@@ -154,6 +155,8 @@ split into parts - the text says which \`offset\` to pass to get the next part.`
     const byId = new Map();
     const units = []; // searchable chunks: { doc, section, text, len }
     const postings = new Map(); // token -> [unitIndex, termFrequency, ...]
+    const qPostings = new Map(); // the same, for the questions each unit answers
+    let qTotal = 0, qUnits = 0;
     docs.forEach(doc => {
       byId.set(doc.id.toLowerCase(), doc);
       const sections = (doc.type == "api" || doc.type == "class" || doc.type == "faq") ? [{ title: "", text: doc.text }] : splitSections(doc.text);
@@ -164,23 +167,37 @@ split into parts - the text says which \`offset\` to pass to get the next part.`
         // weight titles and keywords by repeating them
         for (let i = 0; i < 3; i++) tokenize(doc.title, tokens);
         for (let i = 0; i < 2; i++) tokenize(doc.keywords + " " + section.title, tokens);
-        // questions this section answers, from EspruinoAITools/docs/questions.js (only used for search)
-        if (doc.questions && doc.questions[section.title]) tokenize(doc.questions[section.title], tokens);
         tokenize(section.text, tokens);
-        const tf = new Map();
-        tokens.forEach(t => tf.set(t, (tf.get(t) || 0) + 1));
         const u = units.length;
-        units.push({ doc, section, len: tokens.length });
-        tf.forEach((count, t) => {
-          let p = postings.get(t);
-          if (!p) postings.set(t, p = []);
-          p.push(u, count);
-        });
+        const unit = { doc, section, len: tokens.length };
+        units.push(unit);
+        addPostings(postings, u, tokens);
+        // questions this section answers (only used for search). These are scored as a separate
+        // field, as they'd be swamped by the text of a long section.
+        const questions = doc.questions && doc.questions[section.title];
+        if (questions) {
+          const qTokens = tokenize(questions);
+          unit.qLen = qTokens.length;
+          qTotal += qTokens.length;
+          qUnits++;
+          addPostings(qPostings, u, qTokens);
+        }
       });
     });
     const avgLen = units.reduce((a, u) => a + u.len, 0) / units.length;
-    docsIndex = { info: { built: data.built, espruino_version: data.espruino_version, entries: docs.length, faq_built: data.faq_built }, docs, byId, units, postings, avgLen };
+    docsIndex = { info: { built: data.built, espruino_version: data.espruino_version, entries: docs.length, faq_built: data.faq_built }, docs, byId, units, postings, avgLen,
+      qPostings, qAvgLen: qTotal / Math.max(qUnits, 1), qUnits };
     return docsIndex;
+  }
+
+  function addPostings(postings, u, tokens) {
+    const tf = new Map();
+    tokens.forEach(t => tf.set(t, (tf.get(t) || 0) + 1));
+    tf.forEach((count, t) => {
+      let p = postings.get(t);
+      if (!p) postings.set(t, p = []);
+      p.push(u, count);
+    });
   }
 
   function fetchJSON(url, timeout) {
@@ -259,25 +276,32 @@ split into parts - the text says which \`offset\` to pass to get the next part.`
       if (types && types.includes("all")) types = undefined;
       const terms = [...new Set(tokenize(query))];
       const scores = new Map();
-      const N = idx.units.length, k1 = 1.2, b = 0.75;
-      terms.forEach(t => {
-        const p = idx.postings.get(t);
-        if (!p) return;
-        const df = p.length / 2;
-        const idf = Math.log(1 + (N - df + 0.5) / (df + 0.5));
-        for (let i = 0; i < p.length; i += 2) {
-          const u = idx.units[p[i]], tf = p[i + 1];
-          const s = idf * tf * (k1 + 1) / (tf + k1 * (1 - b + b * u.len / idx.avgLen));
-          scores.set(p[i], (scores.get(p[i]) || 0) + (u.doc.type == "faq" ? s * FAQ_SCORE * u.doc.w : s));
-        }
+      const k1 = 1.2, b = 0.75;
+      // BM25 over the text, then over the questions each unit answers
+      [[idx.postings, idx.units.length, "len", idx.avgLen, 1], [idx.qPostings, idx.qUnits, "qLen", idx.qAvgLen, QUESTION_WEIGHT]].forEach(([postings, N, lenField, avgLen, weight]) => {
+        terms.forEach(t => {
+          const p = postings.get(t);
+          if (!p) return;
+          const df = p.length / 2;
+          const idf = Math.log(1 + (N - df + 0.5) / (df + 0.5));
+          for (let i = 0; i < p.length; i += 2) {
+            const u = idx.units[p[i]], tf = p[i + 1];
+            const s = weight * idf * tf * (k1 + 1) / (tf + k1 * (1 - b + b * u[lenField] / avgLen));
+            scores.set(p[i], (scores.get(p[i]) || 0) + (u.doc.type == "faq" ? s * FAQ_SCORE * u.doc.w : s));
+          }
+        });
       });
       // Boost exact name matches - eg. 'setWatch', 'g.drawString', 'Puck.js'
-      const words = query.toLowerCase().split(/[\s,;]+/).map(w => w.replace(/^[^\w$]+|[^\w$]+$/g, "")).filter(Boolean);
+      const rawWords = query.split(/[\s,;]+/).map(w => w.replace(/^[^\w$]+|[^\w$]+$/g, "")).filter(Boolean);
+      const words = rawWords.map(w => w.toLowerCase());
+      // Words that look like code (g.drawString, getBattery, LED1) - or a single word - can match
+      // the end of an API name. Otherwise 'read temperature' would find every .read function
+      const codeWords = rawWords.filter(w => rawWords.length == 1 || /[.$_\d]|[a-z][A-Z]/.test(w)).map(w => w.toLowerCase());
       if (words.length <= 4) idx.units.forEach((u, i) => {
         if (u.section.title || u.doc.type == "faq") return;
         const name = u.doc.id.substr(u.doc.id.indexOf(":") + 1).toLowerCase().replace(/ (event|constructor)$/, "");
-        if (words.some(w => w == name || u.doc.title.toLowerCase() == w)) scores.set(i, (scores.get(i) || 0) + 20);
-        else if (u.doc.type == "api" && words.some(w => lastPart(w) == lastPart(name))) scores.set(i, (scores.get(i) || 0) + 8);
+        if (codeWords.some(w => w == name) || words.some(w => u.doc.title.toLowerCase() == w)) scores.set(i, (scores.get(i) || 0) + 20);
+        else if (u.doc.type == "api" && codeWords.some(w => lastPart(w) == lastPart(name))) scores.set(i, (scores.get(i) || 0) + 8);
       });
       const ranked = [...scores].sort((a, b) => b[1] - a[1]);
       const results = [], seen = new Map();
@@ -287,11 +311,13 @@ split into parts - the text says which \`offset\` to pass to get the next part.`
         const unit = idx.units[u];
         if (types && !types.includes(unit.doc.type)) continue;
         if (unit.doc.type == "faq" && faqCount++ >= maxFaq) continue;
+        const id = unit.doc.id + (unit.section.title ? "#" + unit.section.title : "");
+        if (results.some(r => r.id == id)) continue; // a page with the same heading twice
         const n = seen.get(unit.doc) || 0; // at most 2 sections from any one page
         if (n >= 2) continue;
         seen.set(unit.doc, n + 1);
         results.push({
-          id: unit.doc.id + (unit.section.title ? "#" + unit.section.title : ""),
+          id,
           type: unit.doc.type,
           title: unit.doc.title + (unit.section.title ? " > " + unit.section.title : ""),
           url: unit.doc.url,
